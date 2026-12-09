@@ -1,6 +1,8 @@
 services:
   workbench:
     build: .
+    # tini as PID 1: reaps orphaned/zombie processes left by agent commands
+    init: true
     image: agent-workbench:latest
     env_file: .env
     ports:

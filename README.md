@@ -43,10 +43,10 @@ docker compose up -d --build
 - **网关兼容适配**：网关只接受由客户端执行的 `function`/`custom` 工具，Codex 默认带的 `namespace:multi_agent_v1`（子 Agent）等工具会被拒绝（报错"仅支持客户端执行的 function/custom 工具"）。我用一个本地日志代理抓到了 Codex 实际发出的工具列表，然后在生成的 `config.toml` 里关掉了 `agents`、`goals`、`image_generation` 和 `web_search`。见 [`docker-entrypoint.sh`](docker-entrypoint.sh)。
 - **调用方式**：每一轮都单独起一个 `codex exec --json` 子进程，cwd 设为该会话的工作区。stdout 是 JSONL，由 [`server/runner.js`](server/runner.js) 转成统一的事件（文本、工具调用、工具结果、计划、错误、结果），通过 SSE 推给浏览器。之所以每轮一个进程、而不是常驻进程，是因为这样崩溃、超时、取消都只影响这一轮，状态也更简单。多轮上下文靠 Codex 自己的 thread（`exec resume`）来接续。
 - **持久化**：没有用数据库。每个会话一个目录：`session.json` 存元数据和每轮状态（原子写），`events.jsonl` 是只追加的事件日志，`workspace/` 是 Agent 的工作目录。Codex 自己的会话记录（`CODEX_HOME`）也放在同一个 volume `/data` 里，所以重启后 `resume` 照样可用。单用户场景下这样足够，排查问题时也可以直接打开文件看。
-- **刷新页面后恢复**：打开会话时先回放 `events.jsonl`，再订阅 SSE。任务运行中刷新页面或切换会话都不会丢进度。
+- **刷新页面后恢复，断线补发**：每条事件都有递增的 `seq`（即它在 `events.jsonl` 中的行号），SSE 以它作为 `id:` 发送。打开会话时，先取历史事件，再用 `?after=<最后一个 seq>` 订阅；浏览器自动重连时还会带上 `Last-Event-ID`。服务端先订阅、再回放日志里比这个 seq 新的事件、然后继续推实时事件，并按 seq 去重。所以"取完历史到订阅之间"和"断线期间"产生的事件都会补发，且只出现一次（`scripts/sse-test.js`）。状态类消息不回放，重连后前端会重新读一次当前状态。
 - **异常处理**：
   - 同一会话已有任务在跑时再发消息，返回 409；全局并发超过上限返回 429，前端会提示原因。
-  - 单轮超时会先 SIGTERM，再 SIGKILL；用户点停止也走同样的流程，状态记为 `cancelled`。
+  - **停止和超时会清理整棵进程树**：Agent 执行的命令可能比 Codex 活得更久（后台任务、`setsid`、双重 fork）。每一轮启动时，Codex 都带一个环境变量 `WORKBENCH_TURN=<turnId>`，所有子孙进程都会继承它。停止时扫描 `/proc`，按这个标记加上父子关系找出这一轮的全部进程，先 TERM 再 KILL，**确认全部退出后**才把状态记为 `cancelled`。正常结束时也会清理这一轮遗留的后台进程。完成判定改用 `exit` 事件，因为遗留子进程如果继承了 stdout 管道，`close` 事件会一直不触发，任务会永远停在"执行中"。容器用 `init: true`（tini）回收孤儿和僵尸进程（`scripts/cancel-test.sh`）。
   - CLI 非正常退出时，把 stderr 的最后几行显示给用户；模型或 API 报错（`turn.failed` / `error` 事件）原样展示。
   - 服务重启时，仍标记为 `running` 的轮次会改成 `interrupted` 并提示用户，用户可以直接发消息继续。
   - 如果 `resume` 找不到之前的 thread（比如数据卷被清空），自动退回到新的上下文，工作区文件保留。
@@ -66,6 +66,7 @@ docker compose up -d --build
 - 文件接口的加固只在 Linux 上（依赖 `/proc/self/fd`）核对 fd，结论也只限于回归测试覆盖的场景。竞态下仍可能在工作区外**创建一个空文件**（open 带了 O_CREAT，随后被 fd 核对拒绝），但不会写入内容，也不会截断已有文件。
 - 这里的信任边界是**容器**：防的是 Agent 影响宿主机，不防 Agent 本身。能否联网取决于 Docker 网络，也没有对单个会话做 CPU 或内存配额。
 - 停止任务后，Codex 可能来不及把这一轮写进它的 thread，下一轮的上下文可能缺少被中断的那部分。
+- 进程树清理依赖 Linux `/proc` 和环境变量标记：如果某个命令主动清空了自己的环境变量，同时又脱离了父子关系，就可能漏掉。每一轮结束时，这一轮启动的后台服务（比如 dev server）也会被一起结束，这是有意的设计。
 
 ## 演示与验证
 

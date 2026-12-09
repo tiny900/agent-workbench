@@ -81,17 +81,38 @@ app.post('/api/sessions/:id/cancel', wrap((req, res) => {
 }));
 
 // Server-sent events: live agent events for one session.
+// Server-sent events: live agent events for one session, with replay.
+// A client passes the last seq it has (?after=N, or the browser's automatic
+// Last-Event-ID on reconnect); we subscribe first, then replay everything logged
+// after N from events.jsonl, then continue live — de-duplicated by seq, so events
+// emitted between the history fetch and the subscription (or during a dropped
+// connection) are neither lost nor shown twice.
 app.get('/api/sessions/:id/stream', wrap((req, res) => {
   mustSession(req.params.id);
+  const after = Math.max(Number(req.query.after) || 0, Number(req.get('Last-Event-ID')) || 0);
   res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
   res.flushHeaders();
-  const send = (ev) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+  let lastSent = after;
+  let replaying = true;
+  const queued = [];
+  const write = (ev) => {
+    if (ev.seq) {
+      if (ev.seq <= lastSent) return; // already delivered (replay/live overlap)
+      lastSent = ev.seq;
+      res.write(`id: ${ev.seq}\n`);
+    }
+    res.write(`data: ${JSON.stringify(ev)}\n\n`);
+  };
+  const onEvent = (ev) => (replaying ? queued.push(ev) : write(ev));
   const key = 'event:' + req.params.id;
-  runner.bus.on(key, send);
+  runner.bus.on(key, onEvent); // subscribe before reading the log: nothing can fall in between
+  for (const ev of store.readEvents(req.params.id, after)) write(ev);
+  replaying = false;
+  for (const ev of queued) write(ev);
   const ping = setInterval(() => res.write(': ping\n\n'), 20000);
   req.on('close', () => {
     clearInterval(ping);
-    runner.bus.off(key, send);
+    runner.bus.off(key, onEvent);
   });
 }));
 

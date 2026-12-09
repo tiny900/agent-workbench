@@ -16,6 +16,7 @@ let es = null; // EventSource
 let toolNodes = {}; // toolId -> details element
 let knownFiles = new Set();
 let runningNode = null;
+let lastSeq = 0; // highest event seq rendered for the current session
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -80,7 +81,11 @@ async function openSession(id) {
   $('title').value = s.title;
   $('timeline').innerHTML = '';
   $('pendingUploads').textContent = '';
-  for (const ev of s.events) renderEvent(ev);
+  lastSeq = 0;
+  for (const ev of s.events) {
+    renderEvent(ev);
+    lastSeq = Math.max(lastSeq, ev.seq || 0);
+  }
   setStatus(s.running ? 'running' : (s.turns.at(-1) || {}).status || 'idle');
   $('zipLink').href = `/api/sessions/${id}/archive`;
   knownFiles = null;
@@ -88,9 +93,27 @@ async function openSession(id) {
   loadSessions();
   scrollDown(true);
 
-  es = new EventSource(`/api/sessions/${id}/stream`);
+  // ?after= replays anything logged since the history fetch; on reconnects the
+  // browser also sends Last-Event-ID, so gaps during a dropped connection are refilled.
+  es = new EventSource(`/api/sessions/${id}/stream?after=${lastSeq}`);
+  let dropped = false;
+  es.onopen = async () => {
+    if (!dropped || current !== id) return;
+    dropped = false;
+    // Status ('turn') messages are not replayed; re-read the current state after a gap.
+    try {
+      const fresh = await api('/api/sessions/' + id);
+      if (current === id) setStatus(fresh.running ? 'running' : (fresh.turns.at(-1) || {}).status || 'idle');
+      loadSessions();
+      loadFiles();
+    } catch {}
+  };
   es.onmessage = (m) => {
     const ev = JSON.parse(m.data);
+    if (ev.seq) {
+      if (ev.seq <= lastSeq) return; // already rendered
+      lastSeq = ev.seq;
+    }
     if (ev.kind === 'turn') {
       setStatus(ev.turn && ev.turn.status);
       loadSessions().then(() => {
@@ -104,7 +127,7 @@ async function openSession(id) {
     scrollDown();
     if (ev.kind === 'tool_result' || ev.kind === 'upload' || ev.kind === 'result') scheduleFiles();
   };
-  es.onerror = () => { /* EventSource reconnects automatically */ };
+  es.onerror = () => { dropped = true; /* EventSource reconnects automatically */ };
 }
 
 function setStatus(st) {

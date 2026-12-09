@@ -52,7 +52,7 @@ $ python3 outputs/wordfreq.py /tmp/t.txt --top 2 --json --stopwords /tmp/sw.txt 
 
 ## 多会话、离开后回来、异常处理
 
-- **多会话并行和切换**：A 和 B 同时运行，左侧状态点实时显示"运行中"。切换会话时，先回放事件日志，再订阅 SSE，进度不会丢。
+- **多会话并行和切换**：A 和 B 同时运行，左侧状态点实时显示"运行中"。切换会话时，先回放事件日志，再订阅 SSE，并从最后一个 seq 补发；断线重连同理（见下文"SSE 断线补发"）。
 - **关闭页面后回来**：所有状态都在服务端的 `/data` volume 里。刷新页面或重新打开后，会话列表、完整时间线和文件都还在。
 - **服务重启**（截图 [05](screenshots/05-restart-interrupted-then-resume.jpg)）：B 的第 2 轮运行中执行了 `docker compose up -d --build`。重启后这一轮被标为 `interrupted`，并提示"Server restarted while this task was running. Send a message to continue."。再次发送消息后，Agent 接上**同一个 Codex thread**（`01a259af…`）完成了任务。说明 thread 存在 volume 里，重启后照样能 resume。
   - 备注：被中断的那一轮 prompt 显示为乱码。原因是我在 Windows Git Bash 里用 curl 直接发了中文，curl 按本地代码页编码了文本。这是测试客户端的问题，通过浏览器发送的消息都正常。
@@ -115,3 +115,37 @@ PASS  deleted session gone
 结论的边界：
 - 这里**只验证了回归测试覆盖的场景**。竞态下仍可能在工作区外创建一个空文件（不写内容，也不截断已有文件）。
 - Agent 和服务仍然共享同一个容器、同一个 uid 和整个 `/data`，Agent 也能读到 API key。会话目录只用于组织文件，不是安全隔离。真正的隔离需要每个会话一个容器（或独立 uid），并由出口代理持有 key。
+
+## 停止任务清理进程树（第三轮复盘后修复）
+
+`scripts/cancel-test.sh` 在容器里另起一个服务实例，使用假 Agent [`scripts/fake-agent.sh`](../scripts/fake-agent.sh)。这个假 Agent 输出 Codex 格式的 JSONL，然后启动三个持续写文件的进程：普通后台子进程、`setsid` 新会话进程、双重 fork 出来被 PID 1 收养的孤儿进程。随后点"停止任务"，检查以下几项。
+
+| 检查 | `152fdaa`（之前） | 当前版本 |
+|---|---|---|
+| 停止后状态变为 `cancelled` | ❌ 一直显示"执行中"（遗留进程占着 stdout 管道，`close` 事件不触发） | ✅ |
+| 显示"已停止"时没有写文件的进程存活 | ❌ | ✅ |
+| 停止后文件不再增长 | ❌（1.5 秒内从 480 行涨到 507 行） | ✅ |
+| 没有僵尸进程 | ❌（Node 作为 PID 1 不回收孤儿） | ✅（`init: true`） |
+| **合计** | **0 passed, 5 failed** | **5 passed, 0 failed** |
+
+说明：修复前的那次运行里，还混有我调试时留下的进程（健康检查用 `--version` 调用假 Agent 也会启动写进程，后来已修正测试脚本），所以"进程数"一项的具体数字偏大。但"卡在执行中""文件继续增长""有僵尸进程"这三项结论与这些残留无关。
+
+另外用真实的 Codex 跑了一轮带命令的任务：10.7 秒完成，文件正确写出，事件 seq 从 1 到 6 连续。确认改用 `exit` 事件和清理进程树之后，正常完成的流程没有被破坏。
+
+## SSE 断线补发（第三轮复盘后修复）
+
+`scripts/sse-test.js` 用上传事件来测试，不消耗模型 token。它先取历史，然后在没有连接 SSE 时产生事件，再分别用 `?after=` 和 `Last-Event-ID` 连接，检查补发是否完整、有序、不重复。
+
+| 版本 | 结果 |
+|---|---|
+| 之前 | **1 passed, 5 failed**：未连接期间产生的事件全部丢失，只有实时事件能收到 |
+| 当前 | **6 passed, 0 failed** |
+
+## 当前全部回归测试
+
+| 脚本 | 结果 |
+|---|---|
+| `scripts/smoke.sh` | 15 passed |
+| `scripts/symlink-test.sh` | 19 passed（竞态下 0 次泄露） |
+| `scripts/cancel-test.sh` | 5 passed |
+| `node scripts/sse-test.js` | 6 passed |

@@ -74,28 +74,41 @@ function listSessions() {
 }
 
 function deleteSession(id) {
+  seqCache.delete(id);
   fs.rmSync(sessionDir(id), { recursive: true, force: true });
 }
 
-function appendEvent(id, ev) {
-  fs.appendFileSync(path.join(sessionDir(id), 'events.jsonl'), JSON.stringify(ev) + '\n');
-}
+// Every logged event gets seq = its 1-based line number in events.jsonl, so the
+// SSE stream can resume exactly after the last event a client received.
+const seqCache = new Map(); // sessionId -> last seq written
 
-function readEvents(id) {
+function rawLines(id) {
   const file = path.join(sessionDir(id), 'events.jsonl');
   if (!fs.existsSync(file)) return [];
-  return fs
-    .readFileSync(file, 'utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((l) => {
+  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+}
+
+function appendEvent(id, ev) {
+  if (!seqCache.has(id)) seqCache.set(id, rawLines(id).length);
+  const seq = seqCache.get(id) + 1;
+  ev.seq = seq; // mutates: the same object is then broadcast with its seq
+  fs.appendFileSync(path.join(sessionDir(id), 'events.jsonl'), JSON.stringify(ev) + '\n');
+  seqCache.set(id, seq);
+  return ev;
+}
+
+function readEvents(id, afterSeq = 0) {
+  return rawLines(id)
+    .map((l, i) => {
       try {
-        return JSON.parse(l);
+        const ev = JSON.parse(l);
+        ev.seq = ev.seq || i + 1; // events logged before seq existed
+        return ev;
       } catch {
-        return null; // tolerate a torn last line after a crash
+        return null; // tolerate a torn line after a crash (it still counts as a seq)
       }
     })
-    .filter(Boolean);
+    .filter((ev) => ev && ev.seq > afterSeq);
 }
 
 const outside = () => Object.assign(new Error('path outside workspace'), { status: 400 });

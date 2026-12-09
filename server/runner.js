@@ -100,6 +100,88 @@ function startTurn(sessionId, prompt) {
   return turn;
 }
 
+// ---- process tree control ----
+// Agent commands can outlive the CLI (background jobs, setsid, double fork), so
+// "stopped" must mean every process of the turn is gone, not just the CLI.
+// Each turn's processes carry WORKBENCH_TURN=<turnId> in their environment
+// (inherited by all descendants, also after setsid/reparenting), and we also
+// walk the parent/child tree from the CLI's pid. Linux /proc only.
+const fs = require('fs');
+
+function procList() {
+  const out = [];
+  let ents = [];
+  try {
+    ents = fs.readdirSync('/proc');
+  } catch {
+    return out; // not Linux (local dev): fall back to killing the CLI only
+  }
+  for (const d of ents) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      let env = '';
+      try {
+        env = fs.readFileSync(`/proc/${d}/environ`, 'latin1');
+      } catch {}
+      out.push({ pid: Number(d), ppid, env });
+    } catch {} // process exited while scanning
+  }
+  return out;
+}
+
+function turnPids(rootPid, turnId) {
+  const procs = procList();
+  const marker = `WORKBENCH_TURN=${turnId}\0`;
+  const found = new Set(procs.filter((p) => p.env.includes(marker)).map((p) => p.pid));
+  if (rootPid) found.add(rootPid);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const p of procs) {
+      if (!found.has(p.pid) && found.has(p.ppid)) {
+        found.add(p.pid);
+        grew = true;
+      }
+    }
+  }
+  found.delete(process.pid);
+  // only pids that still exist
+  return [...found].filter((pid) => procs.some((p) => p.pid === pid) || pid === rootPid);
+}
+
+function signalAll(pids, sig) {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, sig);
+    } catch {} // already gone
+  }
+}
+
+// TERM everything, then KILL survivors; resolves once no process of the turn is left.
+async function killTurnTree(rootPid, turnId, graceMs = 3000) {
+  const alive = () => turnPids(null, turnId).concat(rootPid && isAlive(rootPid) ? [rootPid] : []);
+  signalAll(turnPids(rootPid, turnId), 'SIGTERM');
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline && alive().length) await sleep(100);
+  for (let i = 0; i < 20 && alive().length; i++) {
+    signalAll(turnPids(rootPid, turnId), 'SIGKILL');
+    await sleep(100);
+  }
+  return alive().length === 0;
+}
+
+function isAlive(pid) {
+  try {
+    const st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return !/\) [ZX] /.test(st); // zombie/dead counts as gone
+  } catch {
+    return false;
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 function run(sessionId, turnId, prompt, resumeId, isRetry) {
   const common = ['--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox'];
   if (process.env.MODEL_NAME) common.push('-m', process.env.MODEL_NAME);
@@ -108,7 +190,7 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
 
   let child;
   try {
-    child = spawn(AGENT_BIN, args, { cwd: store.workspaceDir(sessionId), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(AGENT_BIN, args, { cwd: store.workspaceDir(sessionId), env: { ...process.env, WORKBENCH_TURN: turnId }, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     emit(sessionId, { turnId, kind: 'error', text: 'Failed to start agent CLI: ' + e.message });
     updateTurn(sessionId, turnId, { status: 'error', endedAt: new Date().toISOString(), error: e.message });
@@ -118,8 +200,7 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
   const state = { child, turnId, cancelled: false, timedOut: false, gotResult: false, stderr: '', lastText: '', failMsg: '' };
   state.timer = setTimeout(() => {
     state.timedOut = true;
-    child.kill('SIGTERM');
-    setTimeout(() => child.kill('SIGKILL'), 5000);
+    killTurnTree(child.pid, turnId);
   }, TURN_TIMEOUT_MS);
   running.set(sessionId, state);
   const startedMs = Date.now();
@@ -177,8 +258,21 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
     state.stderr += '\n' + e.message;
   });
 
-  child.on('close', (code) => {
+  // 'close' waits for stdout to close, which a leftover background command that
+  // inherited the pipe can hold open forever. Use 'exit', then make sure the
+  // whole process tree of the turn is gone before reporting any final state.
+  let finished = false;
+  child.on('exit', (code) => {
+    if (finished) return;
+    finished = true;
     clearTimeout(state.timer);
+    setTimeout(() => finish(code), 200); // let buffered stdout lines arrive
+  });
+  const finish = async (code) => {
+    const clean = await killTurnTree(child.pid, turnId, state.cancelled || state.timedOut ? 1000 : 3000);
+    if (!clean) emit(sessionId, { turnId, kind: 'error', text: 'Some processes started by this task could not be stopped.' });
+    child.stdout.destroy();
+    child.stderr.destroy();
     running.delete(sessionId);
     if (state.gotResult) {
       updateTurn(sessionId, turnId, state.finalPatch);
@@ -203,17 +297,16 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
     const detail = state.stderr.trim().split('\n').slice(-8).join('\n') || `exit code ${code}`;
     emit(sessionId, { turnId, kind: 'error', text: 'Agent exited unexpectedly: ' + truncate(detail, 3000) });
     updateTurn(sessionId, turnId, { status: 'error', endedAt: now, error: `exit ${code}` });
-  });
+  };
 }
 
 function cancel(sessionId) {
   const st = running.get(sessionId);
   if (!st) return false;
+  if (st.cancelled) return true;
   st.cancelled = true;
-  st.child.kill('SIGTERM');
-  setTimeout(() => {
-    if (running.get(sessionId) === st) st.child.kill('SIGKILL');
-  }, 5000);
+  // finish() (on the CLI's exit) reports "cancelled" only after the whole tree is gone
+  killTurnTree(st.child.pid, st.turnId);
   return true;
 }
 
