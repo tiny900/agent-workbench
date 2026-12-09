@@ -50,7 +50,7 @@ docker compose up -d --build
   - CLI 非正常退出时，把 stderr 的最后几行显示给用户；模型或 API 报错（`turn.failed` / `error` 事件）原样展示。
   - 服务重启时，仍标记为 `running` 的轮次会改成 `interrupted` 并提示用户，用户可以直接发消息继续。
   - 如果 `resume` 找不到之前的 thread（比如数据卷被清空），自动退回到新的上下文，工作区文件保留。
-  - 文件接口会校验路径，防止 `../` 越出工作区；预览一律按纯文本返回，并带 `sandbox` CSP，Agent 写出的 HTML 不会在本站源下执行。
+  - 文件接口做两层路径校验：先按字面拦截 `../` 和绝对路径，再用 `realpath` 解析符号链接，确认真实位置仍在工作区内。Agent 在工作区里放一个指向外部的 symlink，下载、预览、上传、zip 都不会被带出去（见 `scripts/symlink-test.sh`）。预览一律按纯文本返回并带 `sandbox` CSP，Agent 写的 HTML 不会在本站源下执行。
 - **安全边界**：容器以非 root 用户（`node`）运行，Agent 用 `--dangerously-bypass-approvals-and-sandbox` 执行命令。这里把**容器当作沙箱**，因为 Codex 自带的 landlock/seccomp 沙箱在多数 Docker 环境里用不了。端口只绑定 `127.0.0.1`。key 只存在于进程环境变量中，Codex 通过 `env_key` 读取，`config.toml` 里不写 key。
 - **Agent 行为约定**：[`agent/AGENTS.md`](agent/AGENTS.md) 会被复制到 `CODEX_HOME`，作为全局指令。内容包括：成果放到 `outputs/`、上传的材料在 `uploads/`、不向用户提问而是写明自己的假设、每轮结束时总结改了哪些文件。
 
@@ -61,7 +61,9 @@ docker compose up -d --build
 - 同一会话里，必须等上一轮结束（或手动停止）才能发下一条消息，不支持在运行中插话。
 - 网关没有提供 `linext-5.3-luna` 的模型元数据，Codex 用的是 fallback 元数据（上下文窗口等估计值），超长会话的自动压缩可能不准确。
 - 工作区文件列表最多显示 2000 个文件，会跳过 `node_modules` 和 `.git`；上传单个文件不超过 50 MB。
-- Agent 拥有容器内的完整命令执行权限，能否联网取决于 Docker 网络。没有对单个会话做 CPU 或内存配额。
+- **会话之间没有安全隔离。** "每个会话一个目录"只是组织方式，不是安全边界：Agent 以和服务相同的用户运行，并关闭了 Codex 自带沙箱，所以能读写整个 `/data`，包括其他会话的文件。
+- **Agent 能读到模型 API key。** Codex 通过环境变量读 key，Agent 执行的命令（比如 `env`，或读服务进程的 `/proc/<pid>/environ`）都能看到它。对单用户本机场景可以接受。要做成多用户，需要每个会话一个容器（至少一个独立 uid），再由出口代理持有 key、只给 Agent 一个临时令牌。
+- 这里的信任边界是**容器**：防的是 Agent 影响宿主机，不防 Agent 本身。能否联网取决于 Docker 网络，也没有对单个会话做 CPU 或内存配额。
 - 停止任务后，Codex 可能来不及把这一轮写进它的 thread，下一轮的上下文可能缺少被中断的那部分。
 
 ## 演示与验证

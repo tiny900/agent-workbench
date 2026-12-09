@@ -108,7 +108,21 @@ const upload = multer({
       }
     },
     // multer decodes names as latin1; restore UTF-8 so Chinese file names survive
-    filename: (req, file, cb) => cb(null, path.basename(Buffer.from(file.originalname, 'latin1').toString('utf8'))),
+    filename: (req, file, cb) => {
+      const name = path.basename(Buffer.from(file.originalname, 'latin1').toString('utf8'));
+      try {
+        // If the agent left a symlink at this name, remove the link itself so the
+        // upload cannot be written through it to a location outside the workspace.
+        // basename() keeps it inside the uploads dir already validated in destination()
+        const dest = path.join(store.safeWorkspacePath(req.params.id, 'uploads'), name);
+        try {
+          if (fs.lstatSync(dest).isSymbolicLink()) fs.unlinkSync(dest);
+        } catch {}
+        cb(null, name);
+      } catch (e) {
+        cb(e);
+      }
+    },
   }),
   limits: { fileSize: 50 * 1024 * 1024, files: 20 },
 });
@@ -151,7 +165,9 @@ app.get('/api/sessions/:id/archive', wrap((req, res) => {
   const zip = archiver('zip', { zlib: { level: 6 } });
   zip.on('error', (e) => fail(res, e));
   zip.pipe(res);
-  zip.glob('**/*', { cwd: store.workspaceDir(s.id), ignore: ['**/node_modules/**', '**/.git/**', '**/__pycache__/**', '**/.venv/**'], dot: true });
+  // Same list the UI shows: regular files only, symlinks are never followed.
+  const root = store.workspaceDir(s.id);
+  for (const f of store.listFiles(s.id)) zip.file(path.join(root, f.path), { name: f.path });
   zip.finalize();
 }));
 

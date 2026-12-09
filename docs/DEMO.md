@@ -89,3 +89,21 @@ PASS  deleted session gone
 | Codex 默认配置 | 报错"仅支持客户端执行的 function/custom 工具" |
 | 用本地代理抓 Codex 发出的 `tools` | `function:exec_command, …, namespace:multi_agent_v1, function:get_goal…`，其中 `namespace` 类型的工具被网关拒绝 |
 | 关闭 `agents`、`goals`、`image_generation`、`web_search` 之后 | 正常运行，`exec resume` 也能接续上下文 |
+
+## 符号链接逃逸（复盘后修复）
+
+原来的路径校验只检查规范化后的路径前缀，不解析符号链接。Agent 能在工作区里创建 symlink，所以存在逃逸：可以通过下载或预览读到工作区外的文件，上传还会顺着链接写到工作区外面、覆盖外部文件。
+
+`scripts/symlink-test.sh` 会在容器里模拟 Agent 放置这些链接：指向外部文件的链接、指向外部目录的链接、悬空链接、把 `uploads/` 本身替换成链接、在上传目标文件名处预先放一个链接。
+
+| 版本 | 结果 |
+|---|---|
+| 修复前 | **5 passed, 7 failed**（外部文件可读，上传写到了工作区外，外部文件被覆盖） |
+| 修复后 | **12 passed, 0 failed**；`smoke.sh` 仍是 15 passed |
+
+修复内容：
+- `safeWorkspacePath` 在字面校验之后再做 `realpath` 校验。目标还不存在时，检查它最深一层已存在的上级目录；悬空链接一律拒绝。
+- 如果上传目标文件名处是 symlink，先删除这个链接本身，再写入文件。
+- zip 改为只打包文件列表里的普通文件，不再用 glob，也不跟随链接。
+
+注意：这个修复只保证**文件接口**不会被带出工作区。Agent 自己在容器里仍然能读写整个 `/data`，见 README 的"已知限制"。

@@ -98,13 +98,37 @@ function readEvents(id) {
     .filter(Boolean);
 }
 
+const outside = () => Object.assign(new Error('path outside workspace'), { status: 400 });
+const isInside = (root, p) => p === root || p.startsWith(root + path.sep);
+
 // Resolve a user-supplied relative path inside the workspace; reject traversal.
+// Two checks: a lexical one (`../`, absolute paths) and a realpath one, because
+// the agent can create symlinks in its workspace that point anywhere.
 function safeWorkspacePath(id, rel) {
   const root = workspaceDir(id);
   const full = path.resolve(root, rel || '.');
-  if (full !== root && !full.startsWith(root + path.sep)) {
-    throw Object.assign(new Error('path outside workspace'), { status: 400 });
+  if (!isInside(root, full)) throw outside();
+  const realRoot = fs.realpathSync(root);
+  // The target may not exist yet (e.g. uploads/ before the first upload):
+  // resolve its deepest existing ancestor instead.
+  // lstat (not exists) so a dangling symlink counts as present and fails realpath.
+  const present = (p) => {
+    try {
+      fs.lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let probe = full;
+  while (probe !== root && !present(probe)) probe = path.dirname(probe);
+  let real;
+  try {
+    real = fs.realpathSync(probe);
+  } catch {
+    throw outside(); // dangling symlink
   }
+  if (!isInside(realRoot, real)) throw outside();
   return full;
 }
 
