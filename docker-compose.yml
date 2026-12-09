@@ -1,0 +1,13 @@
+services:
+  workbench:
+    build: .
+    image: agent-workbench:latest
+    env_file: .env
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    volumes:
+      - workbench-data:/data
+    restart: unless-stopped
+
+volumes:
+  workbench-data:

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Workbench</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="brand">Agent Workbench</div>
+    <button id="newSession" class="primary">+ 新建会话</button>
+    <ul id="sessionList"></ul>
+    <div id="health" class="muted small"></div>
+  </aside>
+
+  <main id="main">
+    <div id="empty" class="empty">
+      <h2>云端 Agent 助手工作台</h2>
+      <p>新建一个会话，让助手开发小工具、分析你上传的材料或整理报告。<br />关闭页面后回来，所有会话、过程和文件都还在。</p>
+    </div>
+    <section id="chat" hidden>
+      <header class="chat-head">
+        <input id="title" class="title-input" />
+        <span id="statusBadge" class="badge"></span>
+        <button id="deleteSession" class="ghost danger" title="删除会话">删除</button>
+      </header>
+      <div id="timeline"></div>
+      <form id="composer">
+        <div id="pendingUploads" class="small muted"></div>
+        <textarea id="input" rows="3" placeholder="描述任务，或对上一次结果提出修改意见…（Ctrl+Enter 发送）"></textarea>
+        <div class="composer-bar">
+          <label class="ghost upload-btn">📎 上传材料<input id="fileInput" type="file" multiple hidden /></label>
+          <span class="spacer"></span>
+          <button type="button" id="cancelBtn" class="ghost danger" hidden>停止任务</button>
+          <button type="submit" id="sendBtn" class="primary">发送</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <aside id="files" hidden>
+    <div class="files-head">
+      <strong>工作区文件</strong>
+      <span class="spacer"></span>
+      <button id="refreshFiles" class="ghost small">刷新</button>
+      <a id="zipLink" class="ghost small" href="#">下载全部 .zip</a>
+    </div>
+    <ul id="fileList"></ul>
+    <div id="preview" hidden>
+      <div class="preview-head"><span id="previewName"></span><span class="spacer"></span><a id="previewDownload">下载</a><button id="closePreview" class="ghost small">×</button></div>
+      <pre id="previewBody"></pre>
+    </div>
+  </aside>
+  <script src="/app.js"></script>
+</body>
+</html>
