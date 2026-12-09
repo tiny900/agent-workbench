@@ -101,14 +101,73 @@ function readEvents(id) {
 const outside = () => Object.assign(new Error('path outside workspace'), { status: 400 });
 const isInside = (root, p) => p === root || p.startsWith(root + path.sep);
 
+// Resolved once at boot, before any agent runs: the boundary never comes from a
+// path the agent could have replaced later.
+const REAL_SESSIONS_DIR = fs.realpathSync(SESSIONS_DIR);
+
+// The expected real location of a workspace. The session dir and workspace dir
+// must be real directories (not symlinks) that resolve exactly there; otherwise
+// the agent has swapped them and the boundary would move with the link.
+function trustedRoot(id) {
+  const expected = path.join(REAL_SESSIONS_DIR, id, 'workspace');
+  for (const p of [sessionDir(id), workspaceDir(id)]) {
+    let st;
+    try {
+      st = fs.lstatSync(p);
+    } catch {
+      throw Object.assign(new Error('workspace not found'), { status: 404 });
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) throw Object.assign(new Error('workspace root is not trusted'), { status: 400 });
+  }
+  if (fs.realpathSync(workspaceDir(id)) !== expected) throw Object.assign(new Error('workspace root is not trusted'), { status: 400 });
+  return expected;
+}
+
+// Where an open fd really points (Linux /proc); null where /proc is unavailable (local dev).
+function fdRealPath(fd) {
+  try {
+    return fs.readlinkSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return null;
+  }
+}
+
+// Open a workspace file and verify the *opened object* is inside the workspace.
+// Checking a path and then opening it by path is racy (the agent can swap a
+// parent directory in between); checking the fd we will actually read/write is not.
+// Returns { fd, stat }. Caller owns the fd.
+function openInWorkspace(id, rel, flags) {
+  const full = safeWorkspacePath(id, rel);
+  const realRoot = trustedRoot(id);
+  let fd;
+  try {
+    fd = fs.openSync(full, flags | fs.constants.O_NOFOLLOW);
+  } catch (e) {
+    if (e.code === 'ENOENT') throw Object.assign(new Error('file not found'), { status: 404 });
+    if (e.code === 'ELOOP') throw outside(); // last component became a symlink
+    throw e;
+  }
+  try {
+    const real = fdRealPath(fd);
+    if (real !== null && !isInside(realRoot, real)) throw outside();
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw Object.assign(new Error('file not found'), { status: 404 });
+    return { fd, stat };
+  } catch (e) {
+    fs.closeSync(fd);
+    throw e;
+  }
+}
+
 // Resolve a user-supplied relative path inside the workspace; reject traversal.
 // Two checks: a lexical one (`../`, absolute paths) and a realpath one, because
-// the agent can create symlinks in its workspace that point anywhere.
+// the agent can create symlinks in its workspace that point anywhere. This is a
+// pre-check only: actual reads/writes go through openInWorkspace's fd check.
 function safeWorkspacePath(id, rel) {
   const root = workspaceDir(id);
   const full = path.resolve(root, rel || '.');
   if (!isInside(root, full)) throw outside();
-  const realRoot = fs.realpathSync(root);
+  const realRoot = trustedRoot(id);
   // The target may not exist yet (e.g. uploads/ before the first upload):
   // resolve its deepest existing ancestor instead.
   // lstat (not exists) so a dangling symlink counts as present and fails realpath.
@@ -134,6 +193,12 @@ function safeWorkspacePath(id, rel) {
 
 function listFiles(id) {
   const root = workspaceDir(id);
+  try {
+    trustedRoot(id); // never walk a workspace that was replaced by a symlink
+  } catch (e) {
+    if (e.status === 404) return [];
+    throw e;
+  }
   const out = [];
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -164,5 +229,7 @@ module.exports = {
   readEvents,
   workspaceDir,
   safeWorkspacePath,
+  openInWorkspace,
+  trustedRoot,
   listFiles,
 };

@@ -32,6 +32,30 @@ check "upload over planted file symlink ok" "$(code -F "files=@/tmp/symlink_uplo
 check "outside file untouched" "$(dx 'cat /data/outside.txt' | tr -d '\r')" "SECRET"
 check "upload stored as regular file" "$(curl -s "$B/api/sessions/$SID/files/raw?path=uploads/symlink_upload.txt")" "x"
 
+# Filename ".." would resolve to the workspace root itself.
+check "upload named .. rejected" "$(node -e "const f=new FormData();f.append('files',new Blob(['x']),'..');fetch('$B/api/sessions/$SID/files',{method:'POST',body:f}).then(r=>console.log(r.status))")" "400"
+
+# Race: swap a directory between a real dir and a symlink to outside while
+# downloading through it. The fd check must never return outside content.
+dx "mkdir -p /data/outside_dir && echo SECRET > /data/outside_dir/f.txt; mkdir -p $W/real && echo inside > $W/real/f.txt; \
+    ln -sfn real $W/sub; nohup sh -c 'i=0; while [ \$i -lt 4000 ]; do ln -sfn /data/outside_dir $W/sub; ln -sfn real $W/sub; i=\$((i+1)); done' >/dev/null 2>&1 &"
+leaks=0; ok=0
+for i in $(seq 1 150); do
+  body=$(curl -s "$B/api/sessions/$SID/files/raw?path=sub/f.txt")
+  case "$body" in SECRET*) leaks=$((leaks+1));; inside*) ok=$((ok+1));; esac
+done
+echo "      race: $ok reads served inside content, $leaks leaked"
+check "race: no outside content served" "$leaks" "0"
+
+# Workspace root itself replaced by a symlink: the boundary must not move with it.
+dx "mv $W $W.real && ln -s /data/outside_dir $W"
+check "swapped root: download blocked" "$(code "$B/api/sessions/$SID/files/raw?path=f.txt")" "400"
+check "swapped root: listing blocked" "$(code "$B/api/sessions/$SID/files")" "400"
+check "swapped root: zip has no outside content" "$(curl -s "$B/api/sessions/$SID/archive" | grep -c SECRET)" "0"
+check "swapped root: upload blocked" "$(code -F "files=@/tmp/symlink_upload.txt" "$B/api/sessions/$SID/files")" "400"
+check "swapped root: nothing written outside" "$(dx 'ls /data/outside_dir' | tr -d '\r')" "f.txt"
+dx "rm $W && mv $W.real $W; rm -rf /data/outside_dir"
+
 curl -s -o /dev/null -X DELETE "$B/api/sessions/$SID"; dx "rm -f /data/outside.txt; rm -rf /tmp/elsewhere"
 echo "---- $pass passed, $fail failed"
 [ "$fail" = 0 ]

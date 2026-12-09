@@ -96,36 +96,41 @@ app.get('/api/sessions/:id/stream', wrap((req, res) => {
 }));
 
 // ---- workspace files ----
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: (req, file, cb) => {
-      try {
-        const dir = store.safeWorkspacePath(req.params.id, 'uploads');
-        fs.mkdirSync(dir, { recursive: true });
-        cb(null, dir);
-      } catch (e) {
-        cb(e);
-      }
-    },
-    // multer decodes names as latin1; restore UTF-8 so Chinese file names survive
-    filename: (req, file, cb) => {
-      const name = path.basename(Buffer.from(file.originalname, 'latin1').toString('utf8'));
-      try {
-        // If the agent left a symlink at this name, remove the link itself so the
-        // upload cannot be written through it to a location outside the workspace.
-        // basename() keeps it inside the uploads dir already validated in destination()
-        const dest = path.join(store.safeWorkspacePath(req.params.id, 'uploads'), name);
-        try {
-          if (fs.lstatSync(dest).isSymbolicLink()) fs.unlinkSync(dest);
-        } catch {}
-        cb(null, name);
-      } catch (e) {
-        cb(e);
-      }
-    },
-  }),
-  limits: { fileSize: 50 * 1024 * 1024, files: 20 },
-});
+// Every read and write goes through store.openInWorkspace(): open first, then
+// verify where the fd really points, then use only that fd (no check-then-open race).
+const { O_RDONLY, O_WRONLY, O_CREAT } = fs.constants;
+
+// Memory storage so the server, not multer, controls how the target is opened.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 10 } });
+
+function writeUpload(id, name, buffer) {
+  if (!name || name === '.' || name === '..') throw Object.assign(new Error('invalid file name'), { status: 400 });
+  const dir = store.safeWorkspacePath(id, 'uploads');
+  try {
+    fs.mkdirSync(dir); // parent is the trusted workspace root
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+  }
+  const rel = 'uploads/' + name;
+  const dest = path.join(dir, name);
+  // A symlink the agent planted at this name: remove the link itself. Only
+  // "does not exist" is fine to ignore; any other failure aborts the upload.
+  try {
+    if (fs.lstatSync(dest).isSymbolicLink()) fs.unlinkSync(dest);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  // No O_TRUNC: if a race redirected the open, nothing outside is truncated
+  // before the fd check below rejects it.
+  const { fd } = store.openInWorkspace(id, rel, O_WRONLY | O_CREAT);
+  try {
+    fs.ftruncateSync(fd, 0);
+    fs.writeSync(fd, buffer);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return rel;
+}
 
 app.post('/api/sessions/:id/files', (req, res) => {
   try {
@@ -135,9 +140,20 @@ app.post('/api/sessions/:id/files', (req, res) => {
   }
   upload.array('files')(req, res, (err) => {
     if (err) return fail(res, Object.assign(err, { status: 400 }));
-    const names = (req.files || []).map((f) => 'uploads/' + f.filename);
-    store.appendEvent(req.params.id, { kind: 'upload', files: names, ts: new Date().toISOString() });
-    runner.bus.emit('event:' + req.params.id, { kind: 'upload', files: names, ts: new Date().toISOString() });
+    const names = [];
+    try {
+      for (const f of req.files || []) {
+        // multer decodes names as latin1; restore UTF-8 so Chinese file names survive
+        const name = path.basename(Buffer.from(f.originalname, 'latin1').toString('utf8'));
+        names.push(writeUpload(req.params.id, name, f.buffer));
+      }
+    } catch (e) {
+      return fail(res, Object.assign(e, { status: e.status || 400 }));
+    }
+    if (!names.length) return fail(res, Object.assign(new Error('no valid file in upload'), { status: 400 }));
+    const ev = { kind: 'upload', files: names, ts: new Date().toISOString() };
+    store.appendEvent(req.params.id, ev);
+    runner.bus.emit('event:' + req.params.id, ev);
     res.status(201).json({ files: names });
   });
 });
@@ -147,27 +163,51 @@ app.get('/api/sessions/:id/files', wrap((req, res) => {
   res.json(store.listFiles(req.params.id));
 }));
 
+const INLINE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+
 app.get('/api/sessions/:id/files/raw', wrap((req, res) => {
   mustSession(req.params.id);
-  const full = store.safeWorkspacePath(req.params.id, String(req.query.path || ''));
-  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) throw Object.assign(new Error('file not found'), { status: 404 });
-  if (req.query.download) return res.download(full);
-  // Inline preview as plain text for safety (never execute agent-written HTML in our origin)
-  res.set('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self'");
-  const ext = path.extname(full).toLowerCase();
-  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf'].includes(ext)) return res.sendFile(full);
-  res.type('text/plain; charset=utf-8').sendFile(full);
+  const rel = String(req.query.path || '');
+  const { fd, stat } = store.openInWorkspace(req.params.id, rel, O_RDONLY);
+  res.set('Content-Length', String(stat.size));
+  if (req.query.download) {
+    res.attachment(path.basename(rel));
+  } else {
+    // Inline preview as plain text for safety (never execute agent-written HTML in our origin)
+    res.set('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self'");
+    res.type(INLINE_TYPES[path.extname(rel).toLowerCase()] || 'text/plain; charset=utf-8');
+  }
+  const stream = fs.createReadStream(null, { fd, autoClose: true });
+  res.on('close', () => stream.destroy());
+  stream.on('error', (e) => fail(res, e));
+  stream.pipe(res);
 }));
 
-app.get('/api/sessions/:id/archive', wrap((req, res) => {
+app.get('/api/sessions/:id/archive', wrap(async (req, res) => {
   const s = mustSession(req.params.id);
+  const files = store.listFiles(s.id); // regular files only; symlinks are never listed
   res.attachment(`workspace-${s.id.slice(0, 8)}.zip`);
   const zip = archiver('zip', { zlib: { level: 6 } });
   zip.on('error', (e) => fail(res, e));
   zip.pipe(res);
-  // Same list the UI shows: regular files only, symlinks are never followed.
-  const root = store.workspaceDir(s.id);
-  for (const f of store.listFiles(s.id)) zip.file(path.join(root, f.path), { name: f.path });
+  for (const f of files) {
+    let opened;
+    try {
+      opened = store.openInWorkspace(s.id, f.path, O_RDONLY);
+    } catch {
+      continue; // changed or swapped since listing: skip rather than follow it
+    }
+    // Read through the verified fd, one file at a time (bounded fds)
+    let buf;
+    try {
+      buf = fs.readFileSync(opened.fd);
+    } finally {
+      fs.closeSync(opened.fd);
+    }
+    const done = new Promise((r) => zip.once('entry', r));
+    zip.append(buf, { name: f.path });
+    await done;
+  }
   zip.finalize();
 }));
 
