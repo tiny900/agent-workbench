@@ -93,7 +93,10 @@ async function openSession(id) {
     const ev = JSON.parse(m.data);
     if (ev.kind === 'turn') {
       setStatus(ev.turn && ev.turn.status);
-      loadSessions();
+      loadSessions().then(() => {
+        const li = document.querySelector(`#sessionList li[data-id="${current}"] .name`);
+        if (li && document.activeElement !== $('title')) $('title').value = li.textContent;
+      });
       if (ev.turn && ev.turn.status !== 'running') loadFiles();
       return;
     }

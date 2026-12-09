@@ -113,7 +113,7 @@ function listFiles(id) {
   const out = [];
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (ent.name === 'node_modules' || ent.name === '.git') continue;
+      if (['node_modules', '.git', '__pycache__', '.venv'].includes(ent.name)) continue;
       const full = path.join(dir, ent.name);
       const rel = path.relative(root, full).split(path.sep).join('/');
       if (ent.isDirectory()) {

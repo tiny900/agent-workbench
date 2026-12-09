@@ -66,6 +66,7 @@ details.tool pre { white-space: pre-wrap; word-break: break-all; max-height: 300
 #fileList li:hover { background: var(--bg); }
 #fileList .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #fileList li.fresh .fname { color: var(--ok); font-weight: 600; }
+#preview[hidden] { display: none; }
 #preview { border-top: 1px solid var(--line); height: 45%; display: flex; flex-direction: column; }
 .preview-head { display: flex; gap: 6px; align-items: center; padding: 6px 10px; font-size: 12px; border-bottom: 1px solid var(--line); }
 #previewBody { flex: 1; margin: 0; overflow: auto; padding: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }

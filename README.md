@@ -1,0 +1,80 @@
+# Agent Workbench：云端 Agent 助手工作台
+
+在浏览器里使用 **Codex CLI**（`@openai/codex`）。可以新建多个会话，把任务交给助手，实时查看它的执行过程，查看和下载它产出的文件，再提出修改意见让它在同一上下文里继续。关掉页面、甚至重启容器后再回来，会话、过程记录和文件都还在。
+
+```
+Browser (vanilla JS)  ──REST + SSE──►  Node/Express server  ──spawn──►  codex exec --json  ──►  Model API (Responses)
+   sessions / timeline / files            /data/sessions/<id>/          (cwd = session workspace)
+```
+
+## 快速开始
+
+需要 Docker（含 compose）。
+
+```bash
+cp .env.example .env      # 填入平台提供的 MODEL_API_BASE_URL / MODEL_API_KEY / MODEL_NAME
+docker compose up -d --build
+# 浏览器打开 http://localhost:8080
+```
+
+| 变量 | 说明 |
+|---|---|
+| `MODEL_API_BASE_URL` | OpenAI Responses 兼容的地址，带 `/v1`，例如 `https://…/api/model/v1` |
+| `MODEL_API_KEY` | API key。只通过环境变量传入，不写进镜像，也不写进任何配置文件 |
+| `MODEL_NAME` | 模型名，默认 `linext-5.3-luna` |
+| `PORT` | 宿主机端口，默认 8080，只绑定到 `127.0.0.1` |
+| `TURN_TIMEOUT_MS` / `MAX_CONCURRENT` | 可选：单轮超时（默认 20 分钟）、同时运行的任务数上限（默认 3） |
+
+健康检查：`curl localhost:8080/api/health`，会返回 CLI 版本、模型名、API 是否已配置。
+
+## 使用方式
+
+1. **新建会话**，描述任务，比如"写一个命令行小工具并带测试"或"分析我上传的数据写报告"。按 Ctrl+Enter 发送。
+2. **查看进展**：时间线实时显示助手的说明、执行的每条命令（可以展开看输入和输出，✓/✗ 表示成功或失败）、计划、错误，以及每轮的耗时和 token 用量。
+3. **查看和获取成果**：右侧是会话工作区的文件树，本轮新增或修改的文件会高亮。点文件名可以预览，也可以单独下载，或者把整个工作区打包成 `.zip` 下载。
+4. **继续交流**：在同一会话里继续发消息，后端用 `codex exec resume <thread_id>` 接着之前的上下文工作。
+5. **上传材料**：点"📎 上传材料"，文件会放进 `uploads/`（中文文件名也能保留），然后在消息里告诉助手怎么处理。
+6. **多会话**：左侧可以随时切换会话，多个会话能同时运行（数量受 `MAX_CONCURRENT` 限制），每个会话的状态点实时更新。
+7. **停止任务**：任务运行时可以点"停止任务"，已经写出的文件会保留。
+
+## 设计与取舍
+
+- **为什么选 Codex CLI**：考试网关只开放 OpenAI 格式的 `/v1/chat/completions` 和 `/v1/responses`，`/v1/messages` 返回 404，所以 Claude Code 不能直接接，得先写一层协议转换。Codex 原生走 Responses API，配一个自定义 `model_provider` 就能直接用，风险最小。
+- **网关兼容适配**：网关只接受由客户端执行的 `function`/`custom` 工具，Codex 默认带的 `namespace:multi_agent_v1`（子 Agent）等工具会被拒绝（报错"仅支持客户端执行的 function/custom 工具"）。我用一个本地日志代理抓到了 Codex 实际发出的工具列表，然后在生成的 `config.toml` 里关掉了 `agents`、`goals`、`image_generation` 和 `web_search`。见 [`docker-entrypoint.sh`](docker-entrypoint.sh)。
+- **调用方式**：每一轮都单独起一个 `codex exec --json` 子进程，cwd 设为该会话的工作区。stdout 是 JSONL，由 [`server/runner.js`](server/runner.js) 转成统一的事件（文本、工具调用、工具结果、计划、错误、结果），通过 SSE 推给浏览器。之所以每轮一个进程、而不是常驻进程，是因为这样崩溃、超时、取消都只影响这一轮，状态也更简单。多轮上下文靠 Codex 自己的 thread（`exec resume`）来接续。
+- **持久化**：没有用数据库。每个会话一个目录：`session.json` 存元数据和每轮状态（原子写），`events.jsonl` 是只追加的事件日志，`workspace/` 是 Agent 的工作目录。Codex 自己的会话记录（`CODEX_HOME`）也放在同一个 volume `/data` 里，所以重启后 `resume` 照样可用。单用户场景下这样足够，排查问题时也可以直接打开文件看。
+- **刷新页面后恢复**：打开会话时先回放 `events.jsonl`，再订阅 SSE。任务运行中刷新页面或切换会话都不会丢进度。
+- **异常处理**：
+  - 同一会话已有任务在跑时再发消息，返回 409；全局并发超过上限返回 429，前端会提示原因。
+  - 单轮超时会先 SIGTERM，再 SIGKILL；用户点停止也走同样的流程，状态记为 `cancelled`。
+  - CLI 非正常退出时，把 stderr 的最后几行显示给用户；模型或 API 报错（`turn.failed` / `error` 事件）原样展示。
+  - 服务重启时，仍标记为 `running` 的轮次会改成 `interrupted` 并提示用户，用户可以直接发消息继续。
+  - 如果 `resume` 找不到之前的 thread（比如数据卷被清空），自动退回到新的上下文，工作区文件保留。
+  - 文件接口会校验路径，防止 `../` 越出工作区；预览一律按纯文本返回，并带 `sandbox` CSP，Agent 写出的 HTML 不会在本站源下执行。
+- **安全边界**：容器以非 root 用户（`node`）运行，Agent 用 `--dangerously-bypass-approvals-and-sandbox` 执行命令。这里把**容器当作沙箱**，因为 Codex 自带的 landlock/seccomp 沙箱在多数 Docker 环境里用不了。端口只绑定 `127.0.0.1`。key 只存在于进程环境变量中，Codex 通过 `env_key` 读取，`config.toml` 里不写 key。
+- **Agent 行为约定**：[`agent/AGENTS.md`](agent/AGENTS.md) 会被复制到 `CODEX_HOME`，作为全局指令。内容包括：成果放到 `outputs/`、上传的材料在 `uploads/`、不向用户提问而是写明自己的假设、每轮结束时总结改了哪些文件。
+
+## 已知限制
+
+- 单用户，没有登录鉴权，只适合在本机或可信网络使用，不要直接暴露到公网。
+- 输出不是逐字流式的：Codex `exec --json` 在每个 item 完成时才输出，所以时间线以"一条消息、一条命令"为单位更新。
+- 同一会话里，必须等上一轮结束（或手动停止）才能发下一条消息，不支持在运行中插话。
+- 网关没有提供 `linext-5.3-luna` 的模型元数据，Codex 用的是 fallback 元数据（上下文窗口等估计值），超长会话的自动压缩可能不准确。
+- 工作区文件列表最多显示 2000 个文件，会跳过 `node_modules` 和 `.git`；上传单个文件不超过 50 MB。
+- Agent 拥有容器内的完整命令执行权限，能否联网取决于 Docker 网络。没有对单个会话做 CPU 或内存配额。
+- 停止任务后，Codex 可能来不及把这一轮写进它的 thread，下一轮的上下文可能缺少被中断的那部分。
+
+## 演示与验证
+
+见 [`docs/DEMO.md`](docs/DEMO.md)：包含两个完整演示（代码开发、日常数据分析报告）、后续修改、多会话、刷新和重启后恢复，以及截图和 API 记录。
+
+## 目录
+
+```
+server/index.js     HTTP API, SSE, upload/download/zip
+server/runner.js    spawns codex, JSONL → events, cancel/timeout/recovery
+server/store.js     file-based session store, safe path resolution
+public/             single-page UI (no build step)
+agent/AGENTS.md     global instructions given to the agent
+docker-entrypoint.sh  writes Codex config.toml from env at start
+```
