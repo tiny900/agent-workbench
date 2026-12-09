@@ -1,0 +1,16 @@
+date,region,product,units,unit_price,returns
+2026-07-03,North,Notebook,120,4.5,3
+2026-07-03,South,Notebook,80,4.5,1
+2026-07-10,North,Pen,300,1.2,10
+2026-07-17,East,Backpack,25,38.0,2
+2026-07-24,South,Pen,260,1.2,4
+2026-08-01,North,Backpack,40,38.0,6
+2026-08-08,East,Notebook,150,4.5,2
+2026-08-15,South,Backpack,18,38.0,0
+2026-08-22,East,Pen,410,1.2,12
+2026-08-29,North,Notebook,95,4.5,5
+2026-09-05,South,Notebook,130,4.5,2
+2026-09-12,East,Backpack,33,38.0,1
+2026-09-19,North,Pen,280,1.2,7
+2026-09-26,South,Pen,350,1.2,3
+2026-09-30,East,Notebook,170,4.5,4

@@ -1,0 +1,10 @@
+region,product,revenue,units,returns,return_rate,net_revenue
+East,Backpack,2204.00,58,3,5.17%,2090.00
+East,Notebook,1440.00,320,6,1.88%,1413.00
+East,Pen,492.00,410,12,2.93%,477.60
+North,Backpack,1520.00,40,6,15.00%,1292.00
+North,Notebook,967.50,215,8,3.72%,931.50
+North,Pen,696.00,580,17,2.93%,675.60
+South,Backpack,684.00,18,0,0.00%,684.00
+South,Notebook,945.00,210,3,1.43%,931.50
+South,Pen,732.00,610,7,1.15%,723.60

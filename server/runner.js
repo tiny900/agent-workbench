@@ -156,14 +156,15 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
           durationMs: Date.now() - startedMs,
           tokens: { input: u.input_tokens, cached: u.cached_input_tokens, output: u.output_tokens },
         });
-        updateTurn(sessionId, turnId, {
+        // Applied in 'close' so the UI only unlocks once the process is really gone
+        state.finalPatch = {
           status: ok ? 'done' : 'error',
           endedAt: new Date().toISOString(),
           result: truncate(state.lastText, 20000),
           durationMs: Date.now() - startedMs,
           usage: u,
           error: errMsg,
-        });
+        };
       }
     }
   });
@@ -179,7 +180,10 @@ function run(sessionId, turnId, prompt, resumeId, isRetry) {
   child.on('close', (code) => {
     clearTimeout(state.timer);
     running.delete(sessionId);
-    if (state.gotResult) return; // normal completion already recorded
+    if (state.gotResult) {
+      updateTurn(sessionId, turnId, state.finalPatch);
+      return;
+    }
     const now = new Date().toISOString();
     if (state.cancelled) {
       emit(sessionId, { turnId, kind: 'error', text: 'Task cancelled by user. Files written so far are kept.' });

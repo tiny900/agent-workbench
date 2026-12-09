@@ -10,7 +10,7 @@ const runner = require('./runner');
 const PORT = Number(process.env.PORT || 8080);
 const app = express();
 app.use(express.json({ limit: '1mb' }));
-app.use(express.static(path.join(__dirname, '..', 'public')));
+app.use(express.static(path.join(__dirname, '..', 'public'), { setHeaders: (res) => res.set('Cache-Control', 'no-cache') }));
 
 const wrap = (fn) => (req, res) => {
   try {
@@ -151,7 +151,7 @@ app.get('/api/sessions/:id/archive', wrap((req, res) => {
   const zip = archiver('zip', { zlib: { level: 6 } });
   zip.on('error', (e) => fail(res, e));
   zip.pipe(res);
-  zip.glob('**/*', { cwd: store.workspaceDir(s.id), ignore: ['node_modules/**', '.git/**'], dot: true });
+  zip.glob('**/*', { cwd: store.workspaceDir(s.id), ignore: ['**/node_modules/**', '**/.git/**', '**/__pycache__/**', '**/.venv/**'], dot: true });
   zip.finalize();
 }));
 
