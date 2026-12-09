@@ -121,10 +121,12 @@ app.get('/api/sessions/:id/stream', wrap((req, res) => {
 // verify where the fd really points, then use only that fd (no check-then-open race).
 const { O_RDONLY, O_WRONLY, O_CREAT } = fs.constants;
 
-// Memory storage so the server, not multer, controls how the target is opened.
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 10 } });
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_FILES = 10;
+const MAX_REQUEST_BYTES = 200 * 1024 * 1024; // disk use per request, nothing is buffered in memory
 
-function writeUpload(id, name, buffer) {
+// Prepare and open an upload target, returning a verified, writable fd.
+function openUploadTarget(id, name) {
   if (!name || name === '.' || name === '..') throw Object.assign(new Error('invalid file name'), { status: 400 });
   const dir = store.safeWorkspacePath(id, 'uploads');
   try {
@@ -142,16 +144,51 @@ function writeUpload(id, name, buffer) {
     if (e.code !== 'ENOENT') throw e;
   }
   // No O_TRUNC: if a race redirected the open, nothing outside is truncated
-  // before the fd check below rejects it.
+  // before the fd check rejects it. Truncate only the verified fd.
   const { fd } = store.openInWorkspace(id, rel, O_WRONLY | O_CREAT);
   try {
     fs.ftruncateSync(fd, 0);
-    fs.writeSync(fd, buffer);
-  } finally {
+  } catch (e) {
     fs.closeSync(fd);
+    throw e;
   }
-  return rel;
+  return { fd, rel };
 }
+
+// Multer storage engine that streams each part straight into the verified fd:
+// constant memory regardless of file size, and the same open-then-verify path
+// as every other file access.
+const verifiedFdStorage = {
+  _handleFile(req, file, cb) {
+    let target;
+    try {
+      // multer decodes names as latin1; restore UTF-8 so Chinese file names survive
+      const name = path.basename(Buffer.from(file.originalname, 'latin1').toString('utf8'));
+      target = openUploadTarget(req.params.id, name);
+    } catch (e) {
+      file.stream.resume(); // drain the part so the request can finish
+      return cb(e);
+    }
+    let size = 0;
+    file.stream.on('data', (c) => (size += c.length));
+    const out = fs.createWriteStream(null, { fd: target.fd, autoClose: true });
+    out.on('error', cb);
+    out.on('finish', () => cb(null, { relPath: target.rel, size }));
+    file.stream.pipe(out);
+  },
+  // Called by multer when the request fails after a part was written (e.g. size limit):
+  // empty the partial file through a freshly verified fd, then unlink it.
+  _removeFile(req, file, cb) {
+    try {
+      const { fd } = store.openInWorkspace(req.params.id, file.relPath, O_WRONLY);
+      fs.ftruncateSync(fd, 0);
+      fs.closeSync(fd);
+      fs.unlinkSync(store.safeWorkspacePath(req.params.id, file.relPath));
+    } catch {}
+    cb(null);
+  },
+};
+const upload = multer({ storage: verifiedFdStorage, limits: { fileSize: MAX_FILE_BYTES, files: MAX_FILES } });
 
 app.post('/api/sessions/:id/files', (req, res) => {
   try {
@@ -159,18 +196,15 @@ app.post('/api/sessions/:id/files', (req, res) => {
   } catch (e) {
     return fail(res, e);
   }
-  upload.array('files')(req, res, (err) => {
-    if (err) return fail(res, Object.assign(err, { status: 400 }));
-    const names = [];
-    try {
-      for (const f of req.files || []) {
-        // multer decodes names as latin1; restore UTF-8 so Chinese file names survive
-        const name = path.basename(Buffer.from(f.originalname, 'latin1').toString('utf8'));
-        names.push(writeUpload(req.params.id, name, f.buffer));
-      }
-    } catch (e) {
-      return fail(res, Object.assign(e, { status: e.status || 400 }));
+  if (Number(req.get('content-length') || 0) > MAX_REQUEST_BYTES) {
+    return fail(res, Object.assign(new Error(`upload too large (max ${MAX_REQUEST_BYTES / 1048576} MB per request)`), { status: 413 }));
+  }
+  upload.array('files', MAX_FILES)(req, res, (err) => {
+    if (err) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : err.status || 400;
+      return fail(res, Object.assign(err, { status }));
     }
+    const names = (req.files || []).map((f) => f.relPath);
     if (!names.length) return fail(res, Object.assign(new Error('no valid file in upload'), { status: 400 }));
     const ev = { kind: 'upload', files: names, ts: new Date().toISOString() };
     store.appendEvent(req.params.id, ev);
@@ -218,15 +252,9 @@ app.get('/api/sessions/:id/archive', wrap(async (req, res) => {
     } catch {
       continue; // changed or swapped since listing: skip rather than follow it
     }
-    // Read through the verified fd, one file at a time (bounded fds)
-    let buf;
-    try {
-      buf = fs.readFileSync(opened.fd);
-    } finally {
-      fs.closeSync(opened.fd);
-    }
+    // Stream from the verified fd, one file at a time (bounded fds, constant memory)
     const done = new Promise((r) => zip.once('entry', r));
-    zip.append(buf, { name: f.path });
+    zip.append(fs.createReadStream(null, { fd: opened.fd, autoClose: true }), { name: f.path });
     await done;
   }
   zip.finalize();

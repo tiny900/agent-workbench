@@ -136,12 +136,16 @@ function trustedRoot(id) {
   return expected;
 }
 
-// Where an open fd really points (Linux /proc); null where /proc is unavailable (local dev).
+// Where an open fd really points (Linux /proc). Fails closed: if the location
+// cannot be confirmed, the read/write is refused. The only escape hatch is an
+// explicit opt-in for local development on systems without /proc.
+const ALLOW_UNVERIFIED_FS = process.env.WORKBENCH_ALLOW_UNVERIFIED_FS === '1';
 function fdRealPath(fd) {
   try {
     return fs.readlinkSync(`/proc/self/fd/${fd}`);
-  } catch {
-    return null;
+  } catch (e) {
+    if (ALLOW_UNVERIFIED_FS) return null;
+    throw Object.assign(new Error('cannot verify file location; refusing access'), { status: 500, cause: e });
   }
 }
 
@@ -162,7 +166,7 @@ function openInWorkspace(id, rel, flags) {
   }
   try {
     const real = fdRealPath(fd);
-    if (real !== null && !isInside(realRoot, real)) throw outside();
+    if (real === null ? !ALLOW_UNVERIFIED_FS : !isInside(realRoot, real)) throw outside();
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) throw Object.assign(new Error('file not found'), { status: 404 });
     return { fd, stat };

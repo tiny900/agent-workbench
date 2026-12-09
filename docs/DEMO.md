@@ -141,6 +141,23 @@ PASS  deleted session gone
 | 之前 | **1 passed, 5 failed**：未连接期间产生的事件全部丢失，只有实时事件能收到 |
 | 当前 | **6 passed, 0 failed** |
 
+## 上传流式化与 fd 核对失败即拒绝（第四轮复盘后修复）
+
+`node scripts/upload-test.js` 覆盖以下几项：
+- 一次上传 4 × 45 MB 时，测量服务进程峰值内存 `VmHWM` 的增量；
+- 下载回来的内容与上传的内容 sha256 一致；
+- 超过 50 MB 的文件被拒绝，且不留半截文件；超过 10 个文件被拒绝；
+- 在容器内让 `/proc/self/fd` 不可读，检查读写被拒绝。
+
+| 检查 | `7675e08`（之前） | 当前版本 |
+|---|---|---|
+| 上传 180 MB 时服务峰值内存增长 | ❌ **227.3 MB**（memoryStorage 把整个请求缓存在内存里） | ✅ **37.1 MB**（直接流式写入已核对的 fd） |
+| 无法核对 fd 位置时 | ❌ 放行 | ✅ 拒绝（500） |
+| 超大文件返回码 | 400 | 413 |
+| **合计** | **5 passed, 3 failed** | **8 passed, 0 failed** |
+
+zip 也改为逐个文件、从已核对的 fd 流式读取，不再用 `readFileSync` 把整个文件读进内存。
+
 ## 当前全部回归测试
 
 | 脚本 | 结果 |
@@ -149,3 +166,4 @@ PASS  deleted session gone
 | `scripts/symlink-test.sh` | 19 passed（竞态下 0 次泄露） |
 | `scripts/cancel-test.sh` | 5 passed |
 | `node scripts/sse-test.js` | 6 passed |
+| `node scripts/upload-test.js` | 8 passed |
